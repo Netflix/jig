@@ -64,7 +64,7 @@ final class GradleArguments {
         boolean moduleSources = options.contains("module-source-path") && module != null;
         var sourcePath = new ArrayList<>(sources);
         sourcePath.addAll(view.dependencySources());
-        path(arguments, options.contains("source-path") && !moduleSources, "--source-path", sourcePath);
+        path(arguments, options.contains("source-path"), "--source-path", sourcePath);
         path(arguments, options.contains("processor-path"), "--processor-path", view.processors());
         for (String name : List.of("release", "source", "target", "encoding", "module-version", "main-class")) {
             boolean selected = options.contains(name) && !(release && (name.equals("source") || name.equals("target")));

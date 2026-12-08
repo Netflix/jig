@@ -1017,7 +1017,7 @@ class GradleCommandsTest {
 
     @Test
     @EnabledOnOs({OS.LINUX, OS.MAC})
-    void sourceOptionsChooseThePathForTheSelectedProject() throws Exception {
+    void sourceOptionsExposeEveryRequestedPathForTheSelectedProject() throws Exception {
         var fixture = fixture();
         var classpath = resolve(fixture, "compile", "source-path,module-source-path");
         assertEquals(0, classpath.exitCode(), classpath.error());
@@ -1029,7 +1029,7 @@ class GradleCommandsTest {
         storeCapture(fixture, values);
         var modular = resolve(fixture, "compile", "source-path,module-source-path");
         assertEquals(0, modular.exitCode(), modular.error());
-        assertEquals(List.of("--module-source-path", "example.app=" + sources), arguments(modular));
+        assertEquals(List.of("--source-path", sources.toString(), "--module-source-path", "example.app=" + sources), arguments(modular));
     }
 
     @Test
@@ -1049,7 +1049,9 @@ class GradleCommandsTest {
         storeCapture(fixture, values);
         var modular = resolve(fixture, "compile", "source-path,module-source-path");
         assertEquals(0, modular.exitCode(), modular.error());
-        assertEquals(List.of("--module-source-path", "example.app=" + fixture.project().resolve("custom sources")), arguments(modular));
+        assertEquals(List.of("--source-path", fixture.project().resolve("custom sources")
+                + System.getProperty("path.separator") + archive,
+                "--module-source-path", "example.app=" + fixture.project().resolve("custom sources")), arguments(modular));
     }
 
     @Test

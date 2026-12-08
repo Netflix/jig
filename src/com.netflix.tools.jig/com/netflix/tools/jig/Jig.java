@@ -287,8 +287,7 @@ public class Jig implements ToolProvider, OptionChecker {
     }
 
     public static boolean shouldIncludeSources(Options options) {
-        return options.hasResolveOption("source-path") && !options.hasResolveOption("module-source-path")
-                || options.modulePomRoot != null;
+        return options.hasResolveOption("source-path") && !options.resolveCompilerOptions || options.modulePomRoot != null;
     }
 
     public static String renderArguments(Set<String> resolveOptions, Options options, ModuleResolution resolution,
@@ -485,7 +484,8 @@ public class Jig implements ToolProvider, OptionChecker {
         var selectedSourcePaths = releaseEightCompilation ? resolution.moduleSources().entrySet().stream()
                 .filter(entry -> configurationRoots.contains(entry.getKey()))
                 .collect(Collectors.toMap(Entry::getKey, Entry::getValue)) : sourcePaths;
-        String sourcePath = resolveOptions.contains("source-path") && moduleSourcePath.isEmpty() ? selectedSourcePaths.entrySet().stream()
+        String sourcePath = resolveOptions.contains("source-path") && (!options.resolveCompilerOptions || moduleSourcePath.isEmpty())
+                ? selectedSourcePaths.entrySet().stream()
                 .filter(entry -> !excludedModules.contains(entry.getKey()))
                 .sorted(Entry.comparingByKey())
                 .map(Entry::getValue)

@@ -80,7 +80,7 @@ final class MavenArguments {
         boolean moduleSources = options.contains("module-source-path") && sourceModule != null;
         var sourcePath = new LinkedHashSet<>(sources);
         sourcePath.addAll(view.dependencySources());
-        path(arguments, options.contains("source-path") && !moduleSources, "--source-path", List.copyOf(sourcePath));
+        path(arguments, options.contains("source-path"), "--source-path", List.copyOf(sourcePath));
         value(arguments, options.contains("release"), "--release", view.release());
         value(arguments, options.contains("system") && view.release() == null, "--system", view.system());
         if (module != null) {
