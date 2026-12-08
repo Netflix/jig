@@ -478,7 +478,7 @@ class MavenProjectCommandsTest {
 
     @Test
     @EnabledOnOs({OS.LINUX, OS.MAC})
-    void sourceOptionsChooseThePathForTheSelectedProject() throws Exception {
+    void sourceOptionsExposeEveryRequestedPathForTheSelectedProject() throws Exception {
         var fixture = fixture(false);
         var sources = Files.createDirectories(fixture.project().resolve("sources"));
         var arguments = new String[] {"maven", "--project-base-dir", fixture.project().toString(), "--project", "example:app",
@@ -489,7 +489,7 @@ class MavenProjectCommandsTest {
         Files.writeString(sources.resolve("module-info.java"), "module example.app {}\n");
         var modular = run(arguments);
         assertEquals(0, modular.status(), modular.error());
-        assertEquals("--module-source-path\n\"example.app=" + sources + "\"\n", modular.output());
+        assertEquals("--source-path\n\"" + sources + "\"\n--module-source-path\n\"example.app=" + sources + "\"\n", modular.output());
     }
 
     @Test

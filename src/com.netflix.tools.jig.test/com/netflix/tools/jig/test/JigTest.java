@@ -1366,14 +1366,16 @@ public class JigTest {
     }
 
     @Test
-    void moduleSourcePathsTakePrecedenceWhenBothSourceOptionsAreRequested(@TempDir Path directory) throws Exception {
+    void moduleAndAttachedSourcePathsAreBothAvailableWhenRequested(@TempDir Path directory) throws Exception {
         var sources = directory.resolve("src");
         var application = Files.createDirectories(sources.resolve("example.app"));
         Files.writeString(application.resolve("module-info.java"), "module example.app {}\n");
         var arguments = runJig("--module-source-path", sources.toString(), "-m", "example.app", "--resolve-options",
                 "module-source-path,source-path,module=list");
         assertTrue(arguments.contains("--module-source-path"), arguments);
-        assertFalse(arguments.contains("--source-path"), arguments);
+        assertTrue(arguments.contains("--source-path"), arguments);
+        assertTrue(Jig.shouldIncludeSources(Options.parse(new String[] {"--resolve-options",
+                "module-source-path,source-path", "-m", "example.app"})));
     }
 
     @Test

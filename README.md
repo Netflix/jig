@@ -87,6 +87,8 @@ Launches the JUnit Platform for test discovery and execution.
 
 Resolved options are emitted using Java argument-file syntax, both on stdout and with `--write-argfile`. Quoting preserves spaces and special characters for tools that support `@file` arguments. Prefer writing an argument file and passing it to the consuming tool; argument-file support varies between JDK tools (`jdeps`, for example, does not support it in JDK 25).
 
+`--resolve-options module-source-path,source-path` emits both paths when available: module source roots remain on the module source path, and dependency source attachments are included on the ordinary source path. Callers must request a combination their consuming tool accepts; `javac` and `javadoc` cannot accept both paths together.
+
 Shell command substitution, such as `tool $(jig ...)`, is only a convenience for simple arguments. The shell does not interpret quotes emitted by `jig`, so this form does not preserve arguments that require quoting and may perform filename expansion. Quoting the substitution as `"$(jig ...)"` instead passes the entire output as one argument, not an argument list.
 
 For tools without argument-file support, `xargs` can consume stdout containing ordinary arguments and quoted paths with spaces:
