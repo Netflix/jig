@@ -130,6 +130,8 @@ jig maven --project-base-dir . \
 java @runtime.args com.example.Main
 ```
 
+Requests for `source-path` attach available dependency source JARs for the selected scope, including transitive dependencies. Downloads use Maven's repositories, mirrors, credentials, and local cache. Source-only requests collect the dependency graph without downloading dependency binaries or compiling the project. Dependencies without published sources are left out.
+
 ### Cached build queries
 
 Discovery and resolved arguments are cached across branches and worktrees. Cache hits skip the build tool and output preparation. Gradle queries track build and applied scripts, properties, dependency locks, imported version catalogs, wrapper configuration, and source/resource directories in `buildSrc` and included plugin builds. Creating or removing tracked inputs, or removing resolved dependency files, invalidates the cached answer. Locked immutable selections stay file-driven. Unlocked dynamic selections and changing dependencies use the remaining lifetime of Gradle's cached selections, including buildscript dependencies. Cache hits do not extend those deadlines. Build-launcher environment changes are tracked independently of the runtime hosting `jig`. Use `--refresh` to query the build tool again, or after changes to other files read by build logic. Unused entries are pruned automatically. See [Build Tool Projects](https://github.com/Netflix/jig/wiki/Build-Tool-Projects#caching) for details.

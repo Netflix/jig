@@ -21,6 +21,10 @@
       <instantiation-strategy>singleton</instantiation-strategy>
       <requirements>
         <requirement>
+          <role>REPOSITORY_PACKAGE.RepositorySystem</role>
+          <field-name>repositorySystem</field-name>
+        </requirement>
+        <requirement>
           <role>org.apache.maven.lifecycle.internal.LifecycleDependencyResolver</role>
           <field-name>dependencyResolver</field-name>
         </requirement>

@@ -16,15 +16,20 @@ package com.netflix.tools.jig.test;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
+import java.util.regex.Pattern;
 import java.util.spi.ToolProvider;
 
 import com.netflix.tools.jig.Jig;
+import com.sun.net.httpserver.BasicAuthenticator;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -406,6 +411,126 @@ class MavenIntegrationTest {
     }
 
     @Test
+    void attachesCachedDependencySourcesUsingMavensResolvedScopes() throws Exception {
+        Path root = fixture(true);
+        Path app = root.resolve("app");
+        Path repository = root.resolve("repository");
+        for (String name : List.of("compile", "provided", "runtime", "test", "transitive", "without-sources")) {
+            artifact(repository, name, name.equals("compile") ? dependency("transitive", "compile") : "");
+            if (!name.equals("without-sources")) {
+                sourceArtifact(repository, name);
+            }
+        }
+        String dependencies = dependency("compile", "compile") + dependency("provided", "provided")
+                + dependency("runtime", "runtime") + dependency("test", "test") + dependency("without-sources", "compile");
+        Files.writeString(app.resolve("pom.xml"), pom("app", "", "<dependencies>" + dependencies + "</dependencies>" + customLayout()));
+        Files.createDirectories(app.resolve("sources/java"));
+        for (String options : List.of("source-path", "class-path,source-path", "class-path,module-path,source-path,module-source-path")) {
+            if (options.contains("module-source-path")) {
+                Files.writeString(app.resolve("sources/java/module-info.java"), "module app.mod {}\n");
+            }
+            for (String scope : List.of("compile", "runtime", "test")) {
+                var result = discover(root, "--project", ":app", "--scope", scope, "-r", options);
+                assertEquals(0, result.status(), result.error());
+                var expected = new ArrayList<Path>();
+                expected.add(app.resolve("sources/java"));
+                if (scope.equals("test")) {
+                    expected.add(app.resolve("checks/java"));
+                }
+                for (String name : List.of("compile", "provided", "runtime", "test", "transitive")) {
+                    if (name.equals("provided") && scope.equals("runtime")
+                            || name.equals("runtime") && scope.equals("compile")
+                            || name.equals("test") && !scope.equals("test")) {
+                        continue;
+                    }
+                    expected.add(repository.resolve("fixture/dependencies/" + name + "/1/" + name + "-1-sources.jar"));
+                }
+                assertEquals(Set.copyOf(expected), sourcePaths(result), options + "/" + scope);
+            }
+        }
+        assertFalse(Files.exists(app.resolve("out")));
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void downloadsSourceAttachmentsThroughMavensAuthenticatedMirrorAndReusesThemOffline() throws Exception {
+        Path root = fixture();
+        Path remote = Files.createDirectories(temporaryDirectory.resolve("remote"));
+        for (String name : List.of("downloaded", "without-sources")) {
+            artifact(remote, name, "");
+        }
+        Path sources = sourceArtifact(remote, "downloaded");
+        try (var files = Files.walk(remote)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                Files.writeString(file.resolveSibling(file.getFileName() + ".sha1"),
+                        java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-1").digest(Files.readAllBytes(file))));
+            }
+        }
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                Path file = remote.resolve(exchange.getRequestURI().getPath().substring(1));
+                if (!Files.isRegularFile(file)) {
+                    exchange.sendResponseHeaders(404, -1);
+                    return;
+                }
+                byte[] bytes = Files.readAllBytes(file);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        }).setAuthenticator(new BasicAuthenticator("sources") {
+            @Override
+            public boolean checkCredentials(String user, String password) {
+                return user.equals("source-user") && password.equals("source-password");
+            }
+        });
+        server.start();
+        try {
+            Path settings = root.resolve("settings.xml");
+            Files.writeString(settings, """
+                    <settings>
+                      <mirrors><mirror><id>sources</id><mirrorOf>*</mirrorOf>
+                        <url>http://127.0.0.1:%s/</url>
+                      </mirror></mirrors>
+                      <servers><server><id>sources</id>
+                        <username>source-user</username><password>source-password</password>
+                      </server></servers>
+                    </settings>
+                    """.formatted(server.getAddress().getPort()));
+            launcher(root, "");
+            Path wrapper = root.resolve("mvnw");
+            Files.writeString(wrapper, Files.readString(wrapper).replace(" --offline ", " --settings " + shellQuote(settings.toString()) + " "));
+            Path app = root.resolve("app");
+            Files.writeString(app.resolve("pom.xml"), pom("app", "", "<dependencies>"
+                    + dependency("downloaded", "compile") + dependency("without-sources", "compile") + "</dependencies>" + customLayout()));
+            String[] request = {"--project", ":app", "--scope", "compile", "-r", "source-path"};
+            var result = discover(root, request);
+            assertEquals(0, result.status(), result.error());
+            Path cached = root.resolve("repository/fixture/dependencies/downloaded/1/downloaded-1-sources.jar");
+            assertEquals(Set.of(app.resolve("sources/java"), cached), sourcePaths(result));
+            assertArrayEquals(Files.readAllBytes(sources), Files.readAllBytes(cached));
+            assertFalse(Files.exists(root.resolve("repository/fixture/dependencies/downloaded/1/downloaded-1.jar")));
+            Files.writeString(wrapper, Files.readString(wrapper).replace(" --settings ", " --offline --settings "));
+            var refresh = new ArrayList<>(List.of(request));
+            refresh.add("--refresh");
+            var offline = discover(root, refresh.toArray(String[]::new));
+            assertEquals(0, offline.status(), offline.error());
+            assertEquals(sourcePaths(result), sourcePaths(offline));
+            assertNoBuildOutputs();
+
+            Files.writeString(wrapper, Files.readString(wrapper).replace(" --offline --settings ", " --settings "));
+            Files.writeString(settings, Files.readString(settings).replace("source-password", "incorrect-password"));
+            Files.delete(cached);
+            var unauthorized = discover(root, refresh.toArray(String[]::new));
+            assertNotEquals(0, unauthorized.status(), unauthorized.error());
+            assertTrue(unauthorized.error().contains("downloaded"), unauthorized.error());
+            assertEquals("", unauthorized.output());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void binaryPathsPrepareReactorOutputsAndSourcesLeaveSelectedCompilationToTheCaller() throws Exception {
         Path root = fixture(true);
         Path app = root.resolve("app");
@@ -484,7 +609,7 @@ class MavenIntegrationTest {
 
     @Test
     @EnabledIf("detailedCoverage")
-    void sourceOnlyResolutionUsesConfiguredRootsWithoutResolvingDependencies() throws Exception {
+    void sourceOnlyResolutionRetainsConfiguredRootsWhenDependencySourcesAreUnavailable() throws Exception {
         Path root = fixture();
         Path app = root.resolve("app");
         Files.writeString(app.resolve("pom.xml"), pom("app", "", "<dependencies>" + dependency("missing", "compile") + "</dependencies>" + customLayout()));
@@ -706,6 +831,26 @@ class MavenIntegrationTest {
         try (var jar = new JarOutputStream(Files.newOutputStream(directory.resolve(artifact + "-1.jar")))) {
             jar.finish();
         }
+    }
+
+    private static Path sourceArtifact(Path repository, String artifact) throws Exception {
+        Path directory = Files.createDirectories(repository.resolve("fixture/dependencies/" + artifact + "/1"));
+        Path file = directory.resolve(artifact + "-1-sources.jar");
+        try (var jar = new JarOutputStream(Files.newOutputStream(file))) {
+            jar.putNextEntry(new JarEntry("fixture/dependencies/Dependency.java"));
+            jar.write("package fixture.dependencies; /** Attached dependency documentation. */ public class Dependency {}\n"
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            jar.closeEntry();
+        }
+        return file;
+    }
+
+    private static Set<Path> sourcePaths(Result result) {
+        var lines = result.output().lines().toList();
+        String value = lines.get(lines.indexOf("--source-path") + 1);
+        return java.util.Arrays.stream(value.substring(1, value.length() - 1)
+                .split(Pattern.quote(System.getProperty("path.separator"))))
+                .map(Path::of).collect(java.util.stream.Collectors.toSet());
     }
 
     private Path fixture() throws Exception {

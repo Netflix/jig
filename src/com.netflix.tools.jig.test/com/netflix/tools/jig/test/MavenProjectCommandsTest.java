@@ -1145,7 +1145,7 @@ class MavenProjectCommandsTest {
         Path filter = sources.resolve("ArtifactFilter.java");
         Path cumulative = sources.resolve("CumulativeScopeArtifactFilter.java");
         Path build = sources.resolve("Build.java");
-        Files.writeString(session, "package org.apache.maven.execution; public class MavenSession { public java.util.List<org.apache.maven.project.MavenProject> getProjects() { return java.util.Collections.emptyList(); } public void setProjects(java.util.List<org.apache.maven.project.MavenProject> projects) {} public MavenExecutionResult getResult() { return new MavenExecutionResult(); } public MavenSession clone() { return this; } public MavenExecutionRequest getRequest() { return new MavenExecutionRequest(); } public java.util.Properties getUserProperties() { return new java.util.Properties(); } public void setCurrentProject(org.apache.maven.project.MavenProject project) {} }\n");
+        Files.writeString(session, "package org.apache.maven.execution; public class MavenSession { public java.util.List<org.apache.maven.project.MavenProject> getProjects() { return java.util.Collections.emptyList(); } public void setProjects(java.util.List<org.apache.maven.project.MavenProject> projects) {} public MavenExecutionResult getResult() { return new MavenExecutionResult(); } public MavenSession clone() { return this; } public MavenExecutionRequest getRequest() { return new MavenExecutionRequest(); } public org.eclipse.aether.RepositorySystemSession getRepositorySession() { return null; } public java.util.Properties getUserProperties() { return new java.util.Properties(); } public void setCurrentProject(org.apache.maven.project.MavenProject project) {} }\n");
         Files.writeString(lifecycleParticipant, "package org.apache.maven; public abstract class AbstractMavenLifecycleParticipant { public void afterProjectsRead(org.apache.maven.execution.MavenSession session) {} }\n");
         Files.writeString(listener, "package org.apache.maven.execution; public interface ExecutionListener {}\n");
         Files.writeString(request, "package org.apache.maven.execution; public class MavenExecutionRequest { public java.io.File getUserSettingsFile() { return null; } public java.io.File getGlobalSettingsFile() { return null; } public ExecutionListener getExecutionListener() { return null; } public MavenExecutionRequest setExecutionListener(ExecutionListener listener) { return this; } public MavenExecutionRequest setGoals(java.util.List<String> goals) { return this; } }\n");
@@ -1166,6 +1166,8 @@ class MavenProjectCommandsTest {
                     public java.util.List<String> getRuntimeClasspathElements() { return java.util.Collections.emptyList(); }
                     public java.util.List<String> getTestClasspathElements() { return java.util.Collections.emptyList(); }
                     public void setArtifactFilter(org.apache.maven.artifact.resolver.filter.ArtifactFilter filter) {}
+                    public java.util.Set<org.apache.maven.artifact.Artifact> getArtifacts() { return java.util.Collections.emptySet(); }
+                    public java.util.List<org.eclipse.aether.repository.RemoteRepository> getRemoteProjectRepositories() { return java.util.Collections.emptyList(); }
                     public org.apache.maven.model.Build getBuild() { return new org.apache.maven.model.Build(); }
                 }
                 """);
@@ -1180,10 +1182,29 @@ class MavenProjectCommandsTest {
         Files.writeString(lifecycle, lifecycleInterface
                 ? "package org.apache.maven.lifecycle.internal; public interface LifecycleStarter { void execute(org.apache.maven.execution.MavenSession session); }\n"
                 : "package org.apache.maven.lifecycle.internal; public class LifecycleStarter { public void execute(org.apache.maven.execution.MavenSession session) {} }\n");
+        var repositoryApi = Map.ofEntries(
+                Map.entry("org/eclipse/aether/RepositorySystem.java", "package org.eclipse.aether; public interface RepositorySystem { java.util.List<org.eclipse.aether.resolution.ArtifactResult> resolveArtifacts(RepositorySystemSession session, java.util.Collection<? extends org.eclipse.aether.resolution.ArtifactRequest> requests) throws org.eclipse.aether.resolution.ArtifactResolutionException; }"),
+                Map.entry("org/eclipse/aether/RepositorySystemSession.java", "package org.eclipse.aether; public interface RepositorySystemSession {}"),
+                Map.entry("org/eclipse/aether/artifact/Artifact.java", "package org.eclipse.aether.artifact; public interface Artifact { java.io.File getFile(); }"),
+                Map.entry("org/eclipse/aether/artifact/DefaultArtifact.java", "package org.eclipse.aether.artifact; public class DefaultArtifact implements Artifact { public DefaultArtifact(String group, String artifact, String classifier, String extension, String version) {} public java.io.File getFile() { return null; } }"),
+                Map.entry("org/eclipse/aether/repository/RemoteRepository.java", "package org.eclipse.aether.repository; public class RemoteRepository {}"),
+                Map.entry("org/eclipse/aether/resolution/ArtifactRequest.java", "package org.eclipse.aether.resolution; public class ArtifactRequest { public ArtifactRequest(org.eclipse.aether.artifact.Artifact artifact, java.util.List<org.eclipse.aether.repository.RemoteRepository> repositories, String context) {} }"),
+                Map.entry("org/eclipse/aether/resolution/ArtifactResult.java", "package org.eclipse.aether.resolution; public class ArtifactResult { public boolean isResolved() { return false; } public boolean isMissing() { return true; } public org.eclipse.aether.artifact.Artifact getArtifact() { return null; } }"),
+                Map.entry("org/eclipse/aether/resolution/ArtifactResolutionException.java", "package org.eclipse.aether.resolution; public class ArtifactResolutionException extends Exception { public java.util.List<ArtifactResult> getResults() { return java.util.Collections.emptyList(); } }"),
+                Map.entry("org/apache/maven/artifact/Artifact.java", "package org.apache.maven.artifact; public interface Artifact { String getGroupId(); String getArtifactId(); String getVersion(); }"));
+        for (var api : repositoryApi.entrySet()) {
+            Path file = sources.resolve(api.getKey());
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, api.getValue());
+        }
         Path classes = home.resolve("classes");
         var diagnostics = new StringWriter();
+        var compilerArguments = new ArrayList<>(List.of("--release", "8", "-Xlint:-options", "-g:none", "-d", classes.toString()));
+        try (var files = Files.walk(sources)) {
+            compilerArguments.addAll(files.filter(file -> file.toString().endsWith(".java")).map(Path::toString).sorted().toList());
+        }
         assertEquals(0, ToolProvider.findFirst("javac").orElseThrow().run(new PrintWriter(diagnostics), new PrintWriter(diagnostics),
-                "--release", "8", "-Xlint:-options", "-g:none", "-d", classes.toString(), session.toString(), lifecycleParticipant.toString(), listener.toString(), request.toString(), event.toString(), result.toString(), project.toString(), lifecycle.toString(), resolver.toString(), plan.toString(), calculator.toString(), task.toString(), execution.toString(), filter.toString(), cumulative.toString(), build.toString()), diagnostics.toString());
+                compilerArguments.toArray(String[]::new)), diagnostics.toString());
         Path library = Files.createDirectories(home.resolve("lib")).resolve("maven-core-fixture.jar");
         try (var output = new JarOutputStream(Files.newOutputStream(library)); var paths = Files.walk(classes)) {
             for (Path file : paths.filter(Files::isRegularFile).sorted().toList()) {
