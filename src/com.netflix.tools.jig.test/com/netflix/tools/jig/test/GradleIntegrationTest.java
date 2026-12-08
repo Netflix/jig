@@ -127,6 +127,36 @@ class GradleIntegrationTest {
 
     @Test
     @EnabledIf("detailedCoverage")
+    void sourceResolutionRefreshesWhenCachedDependenciesDisappear() throws Exception {
+        var fixture = fixture(false);
+        Path dependencies = Files.createDirectories(fixture.root().resolve("dependencies"));
+        Path original = dependencies.resolve("original.jar");
+        jar(original, null);
+        Files.writeString(fixture.root().resolve("build.gradle"), "\nfile('evaluations.txt') << 'evaluated\\n'\n", StandardOpenOption.APPEND);
+        Files.writeString(fixture.app().resolve("build.gradle"), """
+                dependencies { implementation fileTree(dir: rootProject.file('dependencies'), include: '*.jar') }
+                """, StandardOpenOption.APPEND);
+        String[] request = {"gradle", "--root-project-dir", fixture.root().toString(), "--project-path", ":app",
+                "--source-set", "main", "--classpath", "compile", "--lenient", "-r", "class-path,source-path"};
+        String first = run(request);
+        assertTrue(first.contains(original.toString()), first);
+        assertEquals(first, run(request));
+        assertEquals(1, Files.readAllLines(fixture.root().resolve("evaluations.txt")).size());
+
+        Files.delete(original);
+        Path replacement = dependencies.resolve("replacement.jar");
+        jar(replacement, null);
+        String refreshed = run(request);
+        assertTrue(refreshed.contains(replacement.toString()), refreshed);
+        assertFalse(refreshed.contains(original.toString()), refreshed);
+        assertEquals(refreshed, run(request));
+        assertEquals(2, Files.readAllLines(fixture.root().resolve("evaluations.txt")).size());
+        assertFalse(Files.exists(fixture.app().resolve("build")));
+        assertFalse(Files.exists(fixture.root().resolve("library/build")));
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
     void sourceResolutionCachesAvailableContextsWhenAnotherContextCannotResolve() throws Exception {
         var fixture = fixture(false);
         Files.writeString(fixture.app().resolve("build.gradle"), """

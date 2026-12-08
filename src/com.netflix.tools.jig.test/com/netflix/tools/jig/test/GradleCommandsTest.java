@@ -408,6 +408,81 @@ class GradleCommandsTest {
 
     @Test
     @EnabledOnOs({OS.LINUX, OS.MAC})
+    void resolutionCacheRefreshesWhenResolvedFilesDisappear() throws Exception {
+        var fixture = cacheFixture();
+        var values = capture(fixture);
+        var files = new java.util.LinkedHashMap<String, Path>();
+        for (String field : List.of("classpath", "module-path", "dependency-sources", "processors")) {
+            Path file = Files.createFile(temporaryDirectory.resolve(field + ".jar"));
+            files.put(field, file);
+            putList(values, field, List.of(file.toString()));
+        }
+        Path output = Files.createDirectories(fixture.project().resolve("classes"));
+        putList(values, "classpath", List.of(files.get("classpath").toString(), output.toString(),
+                fixture.project().resolve("missing classes").toString()));
+        storeCapture(fixture, values);
+        String options = "class-path,module-path,source-path,processor-path";
+        var first = resolve(fixture, "compile", options);
+        assertEquals(0, first.exitCode(), first.error());
+        Files.delete(output);
+        Files.writeString(files.get("classpath"), "updated contents at the same resolved location");
+        assertEquals(first.output(), resolve(fixture, "compile", options).output());
+        assertEquals(1, launches(fixture));
+
+        int expected = 1;
+        for (var entry : files.entrySet()) {
+            Files.delete(entry.getValue());
+            Path replacement = Files.createFile(temporaryDirectory.resolve(entry.getKey() + "-replacement.jar"));
+            putList(values, entry.getKey(), List.of(replacement.toString()));
+            storeCapture(fixture, values);
+            var refreshed = resolve(fixture, "compile", options);
+            assertEquals(0, refreshed.exitCode(), refreshed.error());
+            assertTrue(refreshed.output().contains(replacement.toString()), refreshed.output());
+            assertEquals(++expected, launches(fixture));
+            assertEquals(refreshed.output(), resolve(fixture, "compile", options).output());
+            assertEquals(expected, launches(fixture));
+        }
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void compilerCacheTracksFilesInPathOptions() throws Exception {
+        var fixture = cacheFixture();
+        var values = capture(fixture);
+        var compilerOptions = new ArrayList<String>();
+        var files = new ArrayList<Path>();
+        for (String option : List.of("-cp", "--module-path=", "--processor-path", "--source-path=",
+                "--patch-module=example=", "--module-source-path=example=", "--upgrade-module-path")) {
+            Path file = Files.createFile(temporaryDirectory.resolve("dependency-" + files.size() + ".jar"));
+            files.add(file);
+            if (option.endsWith("=")) {
+                compilerOptions.add(option + file);
+            } else {
+                compilerOptions.add(option);
+                compilerOptions.add(file.toString());
+            }
+        }
+        putList(values, "compiler-options", compilerOptions);
+        storeCapture(fixture, values);
+        String[] request = {"gradle", "--root-project-dir", fixture.root().toString(), "--project-path", ":app",
+                "--source-set", "main", "--resolve-compiler-options"};
+        var first = run(request);
+        assertEquals(0, first.exitCode(), first.error());
+        assertEquals(first.output(), run(request).output());
+        int expected = 1;
+        assertEquals(expected, launches(fixture));
+        for (Path file : files) {
+            Files.delete(file);
+            var refreshed = run(request);
+            assertEquals(0, refreshed.exitCode(), refreshed.error());
+            assertEquals(++expected, launches(fixture));
+            assertEquals(refreshed.output(), run(request).output());
+            assertEquals(expected, launches(fixture));
+        }
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
     void discoveryCacheReusesResultsAcrossWorktreesAndBuildStates() throws Exception {
         var fixture = cacheFixture();
         var first = discoverTsv(fixture);
@@ -476,9 +551,11 @@ class GradleCommandsTest {
     @EnabledOnOs({OS.LINUX, OS.MAC})
     void compilerCacheRelocatesKnownPathsButKeepsOpaqueOptionsLocal() throws Exception {
         var fixture = cacheFixture();
-        Path external = temporaryDirectory.resolve("external dependency.jar").toAbsolutePath();
+        Path external = Files.createFile(temporaryDirectory.resolve("external dependency.jar")).toAbsolutePath();
+        Path local = Files.createFile(fixture.root().resolve("local dependency.jar"));
         var values = capture(fixture);
-        putList(values, "compiler-options", List.of("--class-path", external + java.io.File.pathSeparator + fixture.root().resolve("classes"),
+        putList(values, "compiler-options", List.of("--class-path",
+                external + java.io.File.pathSeparator + local + java.io.File.pathSeparator + fixture.root().resolve("classes"),
                 "--module-source-path=example.app=" + fixture.project().resolve("sources"), "--release", "17"));
         storeCapture(fixture, values);
         String[] request = {"gradle", "--root-project-dir", fixture.root().toString(), "--project-path", ":app", "--source-set", "main",

@@ -235,6 +235,41 @@ class MavenProjectCommandsTest {
 
     @Test
     @EnabledOnOs({OS.LINUX, OS.MAC})
+    void resolutionCacheRefreshesWhenResolvedFilesDisappear() throws Exception {
+        var fixture = cacheFixture();
+        var values = cacheCapture(fixture);
+        var files = new java.util.LinkedHashMap<String, Path>();
+        for (String field : List.of("classpath", "dependency-sources")) {
+            Path file = Files.createFile(temporaryDirectory.resolve(field + ".jar"));
+            files.put(field, file);
+            values.setProperty(field + ".count", "1");
+            values.setProperty(field + ".0", file.toString());
+        }
+        storeCacheCapture(fixture, values);
+        String[] request = {"maven", "--project-base-dir", fixture.project().toString(), "--project", ":app",
+                "--scope", "compile", "-r", "class-path,source-path"};
+        var first = run(request);
+        assertEquals(0, first.status(), first.error());
+        assertEquals(first.output(), run(request).output());
+        int expected = 1;
+        assertEquals(expected, launches(fixture));
+
+        for (var entry : files.entrySet()) {
+            Files.delete(entry.getValue());
+            Path replacement = Files.createFile(temporaryDirectory.resolve(entry.getKey() + "-replacement.jar"));
+            values.setProperty(entry.getKey() + ".0", replacement.toString());
+            storeCacheCapture(fixture, values);
+            var refreshed = run(request);
+            assertEquals(0, refreshed.status(), refreshed.error());
+            assertTrue(refreshed.output().contains(replacement.toString()), refreshed.output());
+            assertEquals(++expected, launches(fixture));
+            assertEquals(refreshed.output(), run(request).output());
+            assertEquals(expected, launches(fixture));
+        }
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
     void resolutionDefaultsToCompileScope() throws Exception {
         var fixture = fixture(false);
         var result = run("maven", "--project-base-dir", fixture.project().toString(), "--project", "example:app", "-r", "class-path,source-path");

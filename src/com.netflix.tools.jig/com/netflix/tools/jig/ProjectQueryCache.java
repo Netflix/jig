@@ -59,7 +59,7 @@ final class ProjectQueryCache {
             }
             revision = hash(input.readAllBytes());
         }
-        String identity = "2\n" + tool + '\n' + request + '\n'
+        String identity = "3\n" + tool + '\n' + request + '\n'
                 + launcher.stream().map(this::relative).toList() + '\n' + buildEnvironment() + '\n' + revision
                 + '\n' + Jig.class.getModule().getDescriptor().rawVersion().orElse("development")
                 + '\n' + System.getProperty("os.name") + '\n' + java.io.File.pathSeparator;
@@ -87,7 +87,7 @@ final class ProjectQueryCache {
         prune();
         for (Path file : entries()) {
             var values = load(file);
-            if (!matches(values)) {
+            if (!matches(values) || !artifactsExist(values)) {
                 continue;
             }
             var captures = new ArrayList<BuildCapture>();
@@ -162,6 +162,7 @@ final class ProjectQueryCache {
             values.setProperty("hash." + index++, fingerprint);
             state.add(name + '\n' + fingerprint);
         }
+        var artifacts = new TreeSet<Path>();
         values.setProperty("records", Integer.toString(captures.size()));
         for (index = 0; index < captures.size(); index++) {
             Properties stored = captures.get(index).properties();
@@ -171,7 +172,7 @@ final class ProjectQueryCache {
                 }
             }
             if ("argfile".equals(stored.getProperty("kind"))) {
-                relocateArguments(stored);
+                relocateArguments(stored, artifacts);
             }
             // Arbitrary compiler/plugin values are not necessarily paths. Keep such
             // answers local rather than rewriting strings we do not understand.
@@ -179,6 +180,13 @@ final class ProjectQueryCache {
                 values.setProperty("location", root.toString());
             }
             values.setProperty("record." + index, BuildCapture.of(tool, stored).encoded());
+        }
+        // Missing project outputs are valid in source projections. Only files
+        // that existed in the resolved answer must survive a cache hit.
+        var files = artifacts.stream().filter(Files::isRegularFile).toList();
+        values.setProperty("artifacts", Integer.toString(files.size()));
+        for (index = 0; index < files.size(); index++) {
+            values.setProperty("artifact." + index, relative(files.get(index).toString()));
         }
         String identity = String.join("\n", state) + '\n' + values.getProperty("location", "");
         Files.createDirectories(directory);
@@ -196,7 +204,7 @@ final class ProjectQueryCache {
         }
     }
 
-    private void relocateArguments(Properties values) throws IOException {
+    private void relocateArguments(Properties values, Set<Path> artifacts) throws IOException {
         var arguments = BuildCapture.of(tool, values).list("arguments");
         String pathOption = null;
         for (int index = 0; index < arguments.size(); index++) {
@@ -204,24 +212,30 @@ final class ProjectQueryCache {
             int equals = argument.indexOf('=');
             String option = equals < 0 ? argument : argument.substring(0, equals);
             if (pathOption != null) {
-                values.setProperty("arguments." + index, relativePaths(pathOption, argument));
+                values.setProperty("arguments." + index, relativePaths(pathOption, argument, artifacts));
                 pathOption = null;
             } else if (PATH_OPTIONS.contains(option)) {
                 if (equals < 0) {
                     pathOption = option;
                 } else {
-                    values.setProperty("arguments." + index, option + "=" + relativePaths(option, argument.substring(equals + 1)));
+                    values.setProperty("arguments." + index, option + "=" + relativePaths(option, argument.substring(equals + 1), artifacts));
                 }
             }
         }
     }
 
-    private String relativePaths(String option, String value) {
+    private String relativePaths(String option, String value, Set<Path> artifacts) {
         int equals = option.equals("--module-source-path") || option.equals("--patch-module") ? value.indexOf('=') : -1;
         String prefix = equals < 0 ? "" : value.substring(0, equals + 1);
         String paths = equals < 0 ? value : value.substring(equals + 1);
         return prefix + String.join(java.io.File.pathSeparator,
-                java.util.Arrays.stream(paths.split(Pattern.quote(java.io.File.pathSeparator), -1)).map(this::relative).toList());
+                java.util.Arrays.stream(paths.split(Pattern.quote(java.io.File.pathSeparator), -1)).map(path -> {
+                    // Wildcard path expressions do not identify individual files.
+                    if (!path.contains("*")) {
+                        artifacts.add(root.resolve(path).normalize());
+                    }
+                    return relative(path);
+                }).toList());
     }
 
     private String relative(String value) {
@@ -289,6 +303,21 @@ final class ProjectQueryCache {
             for (int index = 0; index < inputs; index++) {
                 Path path = Path.of(values.getProperty("input." + index, "").replace(ROOT, root.toString()));
                 if (!path.isAbsolute() || !fingerprint(path).equals(values.getProperty("hash." + index))) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IllegalArgumentException failure) {
+            return false;
+        }
+    }
+
+    private boolean artifactsExist(Properties values) {
+        try {
+            int artifacts = count(values, "artifacts");
+            for (int index = 0; index < artifacts; index++) {
+                Path path = Path.of(values.getProperty("artifact." + index, "").replace(ROOT, root.toString()));
+                if (!path.isAbsolute() || !Files.isRegularFile(path)) {
                     return false;
                 }
             }
