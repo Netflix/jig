@@ -241,6 +241,8 @@ class JigCaptureTask extends DefaultTask {
     @Input String projectPath = ''
     @Input String sourceSet = ''
     @Input List<String> buildFiles = []
+    @Input long validUntil = Long.MAX_VALUE
+    @Internal def resolutionInputs
     @Input List<String> projectPaths = []
     @Input List<String> projectDirectories = []
     @Input List<String> sourceSetNames = []
@@ -261,12 +263,21 @@ class JigCaptureTask extends DefaultTask {
 
     @TaskAction
     void capture() {
+        long deadline = validUntil
+        if (resolutionInputs != null) {
+            def resolution = resolutionInputs instanceof Closure ? resolutionInputs.call() : resolutionInputs.get()
+            if (resolution.failure != null) throw new GradleException(resolution.failure)
+            deadline = Math.min(deadline, resolution.deadline)
+        }
         def values = record(captureKind)
         metadata.each { name, value -> values.setProperty(name, value) }
         values.setProperty('build-path', buildPath)
         values.setProperty('project-path', projectPath)
         values.setProperty('source-set', sourceSet)
         putList(values, 'build-files', buildFiles.unique().sort())
+        if (deadline != Long.MAX_VALUE) {
+            values.setProperty('valid-until', deadline.toString())
+        }
         putList(values, 'project-paths', projectPaths)
         putList(values, 'project-directories', projectDirectories)
         putList(values, 'source-sets', sourceSetNames)
@@ -320,6 +331,215 @@ class JigCaptureTask extends DefaultTask {
     }
 }
 
+// Gradle owns selector matching, active lock state, and dependency lifetimes.
+// Keep their private APIs out of the transport and on-disk cache.
+class JigGradleResolutionInputs {
+    private static final String TARGETS = 'com.netflix.tools.jig.resolutionTargets'
+
+    static void observe(def configuration) {
+        if (configuration.state != Configuration.State.UNRESOLVED || configuration.extensions.extraProperties.has(TARGETS)) return
+        def targets = new java.util.concurrent.ConcurrentHashMap()
+        configuration.extensions.extraProperties.set(TARGETS, targets)
+        // Keep the substitution, not an intermediate target: later rules may
+        // still replace it, including rules installed by beforeResolve hooks.
+        // A substitution rule makes Gradle resolve task dependencies eagerly.
+        // Install the observer only when Gradle is already resolving this input.
+        configuration.incoming.beforeResolve {
+            configuration.resolutionStrategy.dependencySubstitution.all { substitution ->
+                targets[substitution.requested] = substitution
+            }
+        }
+    }
+
+    static def defer(def project, Closure calculation) {
+        // Gradle 3.5 predates Provider and the configuration cache.
+        return GradleVersion.current().baseVersion >= GradleVersion.version('4.0')
+                ? project.provider(calculation) : calculation
+    }
+
+    static Set<Configuration> configurations(FileCollection path) {
+        if (path instanceof Configuration) return [path] as Set
+        def inputs = path instanceof UnionFileCollection ? path.sources
+                : path instanceof ConfigurableFileCollection ? path.from : []
+        def result = new LinkedHashSet<Configuration>()
+        inputs.findAll { it instanceof FileCollection }.each { result.addAll(configurations(it)) }
+        return result
+    }
+
+    static Map capture(def project, Collection configurations) {
+        try {
+            long minimum = Long.MAX_VALUE
+            configurations.each { minimum = Math.min(minimum, deadline(project, it)) }
+            return [deadline: minimum]
+        } catch (GradleException failure) {
+            // Keep an unavailable context as a task failure so --continue can
+            // still capture other source sets. Providers may run during cache storage.
+            return [failure: failure.message ?: failure.toString()]
+        }
+    }
+
+    static long deadline(def project, def configuration, boolean buildscript = false) {
+        def result = configuration.incoming.resolutionResult
+        def dependencies = result.allDependencies
+        def locked = locked(configuration)
+        def targets = configuration.extensions.extraProperties.has(TARGETS)
+                ? configuration.extensions.extraProperties.get(TARGETS) : [:]
+        def selectors = project.services.get(Class.forName('org.gradle.api.internal.artifacts.ivyservice.ivyresolve.strategy.VersionSelectorScheme'))
+        def changing = configuration.allDependencies.findAll {
+            it instanceof org.gradle.api.artifacts.ExternalModuleDependency && it.changing
+        }.collect { it.group + ':' + it.name }.toSet()
+        def lifetimes = [:]
+        def policy = configuration.resolutionStrategy.cachePolicy
+        if (policy.metaClass.respondsTo(policy, 'asImmutable')) policy = policy.asImmutable()
+        dependencies.each { edge ->
+            if (!(edge instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult)
+                    || !(edge.selected.id instanceof ModuleComponentIdentifier)) return
+            def selected = edge.selected.id
+            def requested = targets[edge.requested]?.target ?: edge.requested
+            if (requested instanceof org.gradle.api.artifacts.component.ModuleComponentSelector
+                    && selectors.parseSelector(requested.version).dynamic
+                    && !locked.contains(selected.group + ':' + selected.module + ':' + selected.version)) {
+                def key = [selected, false]
+                if (!lifetimes.containsKey(key)) lifetimes[key] = lifetime(policy, selected, false)
+            }
+            // Locks fix versions, not the contents of changing modules.
+            if (selected.version.endsWith('-SNAPSHOT') || changing.contains(selected.group + ':' + selected.module)) {
+                def key = [selected, true]
+                if (!lifetimes.containsKey(key)) lifetimes[key] = lifetime(policy, selected, true)
+            }
+        }
+        if (lifetimes.isEmpty()) return Long.MAX_VALUE
+        if (lifetimes.values().contains(0L)) return 0L
+        lifetimes = lifetimes.findAll { key, value -> value < Long.MAX_VALUE }
+        if (lifetimes.isEmpty()) return Long.MAX_VALUE
+        def cache = new JigGradleResolutionCache(project, buildscript)
+        long minimum = Long.MAX_VALUE
+        lifetimes.each { key, value -> minimum = Math.min(minimum, cache.remaining(key[0], key[1], value)) }
+        return minimum >= Long.MAX_VALUE - cache.buildTime ? Long.MAX_VALUE : cache.buildTime + minimum
+    }
+
+    private static Set<String> locked(def configuration) {
+        def result = new HashSet<String>()
+        def strategy = configuration.resolutionStrategy
+        if (strategy.metaClass.respondsTo(strategy, 'isDependencyLockingEnabled') && strategy.dependencyLockingEnabled) {
+            def provider = strategy.dependencyLockingProvider
+            def state = provider.metaClass.respondsTo(provider, 'loadLockState', String)
+                    ? provider.loadLockState(configuration.name)
+                    : provider.loadLockState(configuration.name, Class.forName('org.gradle.internal.Describables').of(configuration.name))
+            state.lockedDependencies.each { result.add(it.group + ':' + it.module + ':' + it.version) }
+        }
+        return result
+    }
+
+    private static long lifetime(def policy, def selected, boolean changing) {
+        def module = org.gradle.api.internal.artifacts.DefaultModuleIdentifier.newId(selected.group, selected.module)
+        def version = org.gradle.api.internal.artifacts.DefaultModuleVersionIdentifier.newId(selected)
+        def resolved = [getId: { version }].asType(org.gradle.api.artifacts.ResolvedModuleVersion)
+        if (policy.metaClass.respondsTo(policy, 'versionListExpiry', module, [version] as Set, java.time.Duration.ZERO)) {
+            def expiry = changing ? policy.changingModuleExpiry(selected, resolved, java.time.Duration.ZERO)
+                    : policy.versionListExpiry(module, [version] as Set, java.time.Duration.ZERO)
+            return expiry.keepFor.toMillis()
+        }
+        // Older Gradle exposes only an age predicate. Find its first expired age
+        // without mutating the build's cache policy or assuming the default lifetime.
+        def expires = { age -> changing ? policy.mustRefreshChangingModule(selected, resolved, age)
+                : policy.mustRefreshVersionList(module, [version] as Set, age) }
+        if (expires(0L)) return 0L
+        if (!expires(Long.MAX_VALUE)) return Long.MAX_VALUE
+        long low = 0L
+        long high = Long.MAX_VALUE
+        while (high - low > 1L) {
+            long middle = low + ((high - low) >>> 1)
+            if (expires(middle)) high = middle
+            else low = middle
+        }
+        return high
+    }
+}
+
+// Read Gradle's recorded ages under its own cache lock. Nothing here resolves
+// dependencies or inspects the on-disk cache format.
+class JigGradleResolutionCache {
+    final long buildTime
+    private final def services
+    private final List caches
+    private final List repositories
+
+    JigGradleResolutionCache(def owner, boolean buildscript) {
+        services = owner.services
+        buildTime = service('org.gradle.util.internal.BuildCommencedTimeProvider',
+                'org.gradle.util.BuildCommencedTimeProvider').currentTime
+        def providerType = type('org.gradle.api.internal.artifacts.ivyservice.modulecache.ModuleRepositoryCacheProvider')
+        if (providerType != null) {
+            def provider = services.get(providerType)
+            caches = provider.metaClass.respondsTo(provider, 'getPersistentCaches')
+                    ? [provider.inMemoryOnlyCaches, provider.persistentCaches]
+                    : [provider.inMemoryCaches, provider.caches]
+        } else {
+            caches = [[moduleVersionsCache: service('org.gradle.api.internal.artifacts.ivyservice.dynamicversions.ModuleVersionsCache'),
+                    moduleMetadataCache: service('org.gradle.api.internal.artifacts.ivyservice.modulecache.ModuleMetaDataCache')]]
+        }
+        def inputs
+        if (buildscript) {
+            inputs = owner.buildscript.repositories
+        } else if (type('org.gradle.api.internal.artifacts.RepositoriesSupplier') != null) {
+            inputs = service('org.gradle.api.internal.artifacts.RepositoriesSupplier').get()
+        } else {
+            inputs = owner.repositories
+        }
+        def repositoryType = Class.forName('org.gradle.api.internal.artifacts.ivyservice.ivyresolve.ModuleComponentRepository')
+        repositories = inputs.collect { repository ->
+            def id = repository.createResolver().id
+            return [getId: { id }].asType(repositoryType)
+        }
+    }
+
+    long remaining(def selected, boolean changing, long lifetime) {
+        def module = org.gradle.api.internal.artifacts.DefaultModuleIdentifier.newId(selected.group, selected.module)
+        long age = 0L
+        withCacheLock {
+            repositories.each { repository ->
+                for (def cache : caches) {
+                    def entry = changing ? cache.moduleMetadataCache.getCachedModuleDescriptor(repository, selected)
+                            : cache.moduleVersionsCache.getCachedModuleResolution(repository, module)
+                    if (entry == null || (changing && entry.missing)) continue
+                    long candidate = entry.metaClass.respondsTo(entry, 'getAge') ? entry.age.toMillis() : entry.ageMillis
+                    // An expired entry was not reused by the completed resolution
+                    // (for example, a repository excluded by a content filter).
+                    if (candidate < lifetime) age = Math.max(age, candidate)
+                    break
+                }
+            }
+        }
+        return Math.max(0L, lifetime - age)
+    }
+
+    private def withCacheLock(Closure action) {
+        def providerType = type('org.gradle.api.internal.artifacts.ivyservice.ArtifactCachesProvider')
+        if (providerType != null) {
+            return services.get(providerType).withWritableCache { metadata, lock -> lock.useCache(action) }
+        }
+        return service('org.gradle.api.internal.artifacts.ivyservice.ArtifactCacheLockingManager',
+                'org.gradle.api.internal.artifacts.ivyservice.CacheLockingManager').useCache(action)
+    }
+
+    private def service(String... names) {
+        for (String name : names) {
+            def candidate = type(name)
+            if (candidate != null) return services.get(candidate)
+        }
+        throw new GradleException('Dependency cache inspection is unsupported by Gradle ' + GradleVersion.current().version)
+    }
+
+    private static Class type(String name) {
+        try {
+            return Class.forName(name)
+        } catch (ClassNotFoundException absent) {
+            return null
+        }
+    }
+}
+
 class JigGradleBuildInputs {
     static List<String> project(def project) {
         def files = [project.file('gradle.properties'), project.file('gradle.lockfile'),
@@ -353,7 +573,19 @@ class JigGradleBuildInputs {
 
 def gradleVersion = GradleVersion.current().baseVersion
 def lazyTasks = gradleVersion >= GradleVersion.version('4.9')
-def discoveryFiles = Collections.synchronizedList(new ArrayList<String>())
+// Nested build logic is an input to the owning build, not just to its own queries.
+// Only copies of these values enter capture task state.
+def invocation = gradle
+while (invocation.parent != null) invocation = invocation.parent
+def inputKey = 'com.netflix.tools.jig.buildInputs'
+if (!invocation.extensions.extraProperties.has(inputKey)) {
+    invocation.extensions.extraProperties.set(inputKey, [
+            files: Collections.synchronizedList(new ArrayList<String>()),
+            deadlines: Collections.synchronizedList(new ArrayList<Long>())])
+}
+def buildInputs = invocation.extensions.extraProperties.get(inputKey)
+def discoveryFiles = buildInputs.files
+def discoveryDeadlines = buildInputs.deadlines
 def listeners = gradle.services.get(org.gradle.internal.event.ListenerManager)
 def observeScript = { source ->
     def file = source.resource.file
@@ -405,12 +637,50 @@ if (gradleVersion >= GradleVersion.version('7.0')) {
     ].asType(org.gradle.api.artifacts.DependencyResolutionListener))
 }
 
+def watchResolution = { owner, configurations, boolean buildscript ->
+    configurations.all { configuration ->
+        JigGradleResolutionInputs.observe(configuration)
+        def capture = {
+            discoveryDeadlines.add(JigGradleResolutionInputs.deadline(owner, configuration, buildscript))
+        }
+        if (configuration.state == Configuration.State.UNRESOLVED) {
+            configuration.incoming.afterResolve { capture() }
+        } else {
+            capture()
+        }
+    }
+}
+if (gradleVersion >= GradleVersion.version('6.0')) {
+    gradle.beforeSettings { settings -> watchResolution(settings, settings.buildscript.configurations, true) }
+}
+gradle.beforeProject { project ->
+    project.configurations.all { JigGradleResolutionInputs.observe(it) }
+    watchResolution(project, project.buildscript.configurations, true)
+}
+gradle.afterProject { project, state ->
+    if (state.failure != null || gradle.parent == null) return
+    def sourceSets = project.extensions.findByName('sourceSets')
+    if (sourceSets == null) return
+    def main = sourceSets.findByName('main')
+    if (main == null) return
+    def implicit = gradleVersion >= GradleVersion.version('4.10')
+            ? project.services.get(Class.forName('org.gradle.internal.build.BuildState')).implicitBuild
+            : gradle.parent != null && project.rootDir.name == 'buildSrc'
+    def plugin = implicit || project.plugins.hasPlugin('java-gradle-plugin') || main.resources.srcDirs.any {
+        new File(it, 'META-INF/gradle-plugins').isDirectory()
+    }
+    if (plugin) {
+        discoveryFiles.addAll(main.allSource.sourceDirectories.files.collect { it.canonicalPath })
+        discoveryFiles.addAll(JigGradleBuildInputs.project(project))
+        watchResolution(project, project.configurations, false)
+    }
+}
+
 // Settings define project identities and directories. Root dispatchers route
 // requests using native task references, including on older composite builds.
 gradle.settingsEvaluated { settings ->
-    def invocation = gradle
-    while (invocation.parent != null) {
-        invocation = invocation.parent
+    if (gradleVersion < GradleVersion.version('6.0') && settings.metaClass.respondsTo(settings, 'getBuildscript')) {
+        watchResolution(settings, settings.buildscript.configurations, true)
     }
     // Older versions do not copy command-line project properties to nested builds.
     def parameters = invocation.startParameter.projectProperties
@@ -499,6 +769,7 @@ gradle.settingsEvaluated { settings ->
                     task.description = 'Capture the Java argument view requested by jig'
                     task.buildFiles = new ArrayList<String>(discoveryFiles)
                     task.buildFiles.addAll(JigGradleBuildInputs.project(project))
+                    task.validUntil = discoveryDeadlines.isEmpty() ? Long.MAX_VALUE : discoveryDeadlines.min()
                     task.buildPath = buildPath
                     task.projectPaths = projectPaths
                     task.sourceRoots = project.files()
@@ -566,6 +837,16 @@ gradle.settingsEvaluated { settings ->
                         if (!(compile instanceof JavaCompile)) {
                             throw new GradleException('Compiler option capture requires a JavaCompile task: ' + compile.path)
                         }
+                        def paths = [compile.classpath]
+                        if (compile.options.hasProperty('annotationProcessorPath') && compile.options.annotationProcessorPath != null) {
+                            paths.add(compile.options.annotationProcessorPath)
+                        }
+                        def resolve = {
+                            def configurations = new LinkedHashSet<Configuration>()
+                            paths.each { configurations.addAll(JigGradleResolutionInputs.configurations(it)) }
+                            JigGradleResolutionInputs.capture(project, configurations)
+                        }
+                        task.resolutionInputs = JigGradleResolutionInputs.defer(project, resolve)
                         // This invocation inspects configuration, not whether compilation
                         // would execute. Replace predicates/disabled state and discard
                         // finalizers so querying cannot run compiler-adjacent actions.
@@ -574,6 +855,18 @@ gradle.settingsEvaluated { settings ->
                         compile.setFinalizedBy([])
                         task.dependsOn(compile)
                         return
+                    }
+                    def resolutions = []
+                    if (needsClasspath || requested.contains('source-path')) {
+                        def name = selectedClasspath == 'runtime' ? sourceSet.runtimeClasspathConfigurationName : sourceSet.compileClasspathConfigurationName
+                        resolutions.add(project.configurations.getByName(name))
+                    }
+                    if (needsProcessors && sourceSet.hasProperty('annotationProcessorConfigurationName')) {
+                        resolutions.add(project.configurations.getByName(sourceSet.annotationProcessorConfigurationName))
+                    }
+                    if (!resolutions.empty) {
+                        def resolve = { JigGradleResolutionInputs.capture(project, resolutions) }
+                        task.resolutionInputs = JigGradleResolutionInputs.defer(project, resolve)
                     }
                     task.sourceRoots = sourceSet.allJava.sourceDirectories
                     if (requested.contains('source-path')) {

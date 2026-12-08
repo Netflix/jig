@@ -16,6 +16,7 @@ package com.netflix.tools.jig.test;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -23,12 +24,15 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.jar.Attributes.Name;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 
 import com.netflix.tools.jig.Jig;
+import com.netflix.tools.jig.module.ModuleRepositorySession;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -123,6 +127,36 @@ class GradleIntegrationTest {
         refresh.add("--refresh");
         assertEquals(first, run(refresh.toArray(String[]::new)));
         assertEquals(3, Files.readAllLines(evaluations).size());
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void sourceResolutionRefreshesWhenCachedDependenciesDisappear() throws Exception {
+        var fixture = fixture(false);
+        Path dependencies = Files.createDirectories(fixture.root().resolve("dependencies"));
+        Path original = dependencies.resolve("original.jar");
+        jar(original, null);
+        Files.writeString(fixture.root().resolve("build.gradle"), "\nfile('evaluations.txt') << 'evaluated\\n'\n", StandardOpenOption.APPEND);
+        Files.writeString(fixture.app().resolve("build.gradle"), """
+                dependencies { implementation fileTree(dir: rootProject.file('dependencies'), include: '*.jar') }
+                """, StandardOpenOption.APPEND);
+        String[] request = {"gradle", "--root-project-dir", fixture.root().toString(), "--project-path", ":app",
+                "--source-set", "main", "--classpath", "compile", "--lenient", "-r", "class-path,source-path"};
+        String first = run(request);
+        assertTrue(first.contains(original.toString()), first);
+        assertEquals(first, run(request));
+        assertEquals(1, Files.readAllLines(fixture.root().resolve("evaluations.txt")).size());
+
+        Files.delete(original);
+        Path replacement = dependencies.resolve("replacement.jar");
+        jar(replacement, null);
+        String refreshed = run(request);
+        assertTrue(refreshed.contains(replacement.toString()), refreshed);
+        assertFalse(refreshed.contains(original.toString()), refreshed);
+        assertEquals(refreshed, run(request));
+        assertEquals(2, Files.readAllLines(fixture.root().resolve("evaluations.txt")).size());
+        assertFalse(Files.exists(fixture.app().resolve("build")));
+        assertFalse(Files.exists(fixture.root().resolve("library/build")));
     }
 
     @Test
@@ -319,13 +353,418 @@ class GradleIntegrationTest {
                 repositories { maven { url = rootProject.file('repository') } }
                 dependencies { implementation 'fixture:locked:[1.0,2.0]' }
                 dependencyLocking { lockAllConfigurations() }
+                configurations.all { resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds' }
+                rootProject.file('evaluations.txt') << 'evaluated\\n'
                 """);
         Path lock = fixture.app().resolve("gradle.lockfile");
         String state = "fixture:locked:%s=compileClasspath,runtimeClasspath,testCompileClasspath,testRuntimeClasspath\nempty=annotationProcessor,testAnnotationProcessor\n";
         Files.writeString(lock, state.formatted("1.0"));
         assertTrue(resolve(fixture, "compile", "class-path,source-path").contains("locked-1.0.jar"));
+        assertTrue(resolve(fixture, "compile", "class-path,source-path").contains("locked-1.0.jar"));
+        assertEquals(1, Files.readAllLines(fixture.root().resolve("evaluations.txt")).size());
         Files.writeString(lock, state.formatted("2.0"));
         assertTrue(resolve(fixture, "compile", "class-path,source-path").contains("locked-2.0.jar"));
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void rulePinnedVersionsRemainFileDriven() throws Exception {
+        var fixture = fixture(false);
+        Path repository = fixture.root().resolve("repository");
+        publish(repository, "pinned", "1.0", false, "");
+        Files.writeString(fixture.app().resolve("build.gradle"), """
+                plugins { id 'java' }
+                repositories { maven { url = rootProject.file('repository') } }
+                dependencies { implementation 'fixture:pinned:1.+' }
+                configurations.all {
+                    resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds'
+                    incoming.beforeResolve {
+                        resolutionStrategy.eachDependency { details ->
+                            if (details.requested.group == 'fixture') details.useVersion('1.0')
+                        }
+                    }
+                }
+                """);
+        Path launches = trackGradleInvocations(fixture);
+        String first = resolve(fixture, "compile", "class-path,source-path");
+        assertTrue(first.contains("pinned-1.0.jar"), first);
+        assertEquals(first, resolve(fixture, "compile", "class-path,source-path"));
+        assertEquals(1, Files.readAllLines(launches).size());
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void dynamicVersionRulesStillExpire() throws Exception {
+        var fixture = fixture(false);
+        Path repository = fixture.root().resolve("repository");
+        publish(repository, "redirected", "1.0", false, "");
+        Path versions = Files.createDirectories(repository.resolve("fixture/redirected")).resolve("maven-metadata.xml");
+        String metadata = "<metadata><groupId>fixture</groupId><artifactId>redirected</artifactId><versioning><versions>%s</versions></versioning></metadata>";
+        Files.writeString(versions, metadata.formatted("<version>1.0</version>"));
+        Files.writeString(fixture.app().resolve("build.gradle"), """
+                plugins { id 'java' }
+                repositories { maven { url = rootProject.file('repository') } }
+                dependencies { implementation 'fixture:redirected:unused' }
+                configurations.all {
+                    resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds'
+                    resolutionStrategy.eachDependency { details ->
+                        if (details.requested.group == 'fixture') details.useVersion('1.+')
+                    }
+                }
+                """);
+        assertTrue(resolve(fixture, "compile", "class-path,source-path").contains("redirected-1.0.jar"));
+        publish(repository, "redirected", "1.1", false, "");
+        Files.writeString(versions, metadata.formatted("<version>1.0</version><version>1.1</version>"));
+        assertTrue(resolve(fixture, "compile", "class-path,source-path").contains("redirected-1.1.jar"));
+    }
+
+    @Test
+    void cachedArgumentsKeepTheRemainingNativeLifetime() throws Exception {
+        checkRemainingNativeLifetime("dynamic");
+    }
+
+    @Test
+    void changingModulesKeepTheRemainingNativeLifetime() throws Exception {
+        checkRemainingNativeLifetime("changing");
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void buildscriptSelectionsKeepTheRemainingNativeLifetime() throws Exception {
+        checkRemainingNativeLifetime("buildscript");
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void settingsBuildscriptSelectionsKeepTheRemainingNativeLifetime() throws Exception {
+        checkRemainingNativeLifetime("settings-buildscript");
+    }
+
+    private void checkRemainingNativeLifetime(String kind) throws Exception {
+        var fixture = fixture(false);
+        Path repository = fixture.root().resolve("repository");
+        String artifact = "aged-" + java.util.UUID.randomUUID();
+        publish(repository, artifact, "1.0", false, "");
+        Files.writeString(repository.resolve("fixture/" + artifact + "/maven-metadata.xml"),
+                "<metadata><groupId>fixture</groupId><artifactId>" + artifact
+                        + "</artifactId><versioning><versions><version>1.0</version></versions></versioning></metadata>");
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                Path file = repository.resolve(exchange.getRequestURI().getPath().substring(1)).normalize();
+                if (!file.startsWith(repository) || !Files.isRegularFile(file)) {
+                    exchange.sendResponseHeaders(404, -1);
+                } else if (exchange.getRequestMethod().equals("HEAD")) {
+                    exchange.getResponseHeaders().set("Content-Length", Long.toString(Files.size(file)));
+                    exchange.sendResponseHeaders(200, -1);
+                } else {
+                    exchange.sendResponseHeaders(200, Files.size(file));
+                    Files.copy(file, exchange.getResponseBody());
+                }
+            }
+        });
+        server.start();
+        try {
+            String marker = "lifetime-" + java.util.UUID.randomUUID() + ".gradle";
+            String repositories = "repositories { maven { url = uri('http://127.0.0.1:%d'); %s } }\n"
+                    .formatted(server.getAddress().getPort(), atLeast(6, 0) ? "allowInsecureProtocol = true" : "");
+            String policies = """
+                    configurations.all {
+                        resolutionStrategy.cacheDynamicVersionsFor 3600, 'seconds'
+                        resolutionStrategy.cacheChangingModulesFor 3600, 'seconds'
+                    }
+                    """;
+            boolean buildscript = kind.endsWith("buildscript");
+            String script = "";
+            if (buildscript) {
+                script = "buildscript {\n" + repositories + policies
+                        + "dependencies { classpath 'fixture:" + artifact + ":1.+' }\n}\n";
+                if (kind.equals("settings-buildscript")) {
+                    Path settings = fixture.root().resolve("settings.gradle");
+                    Files.writeString(settings, script + Files.readString(settings));
+                    script = "";
+                }
+            }
+            Files.writeString(fixture.app().resolve("build.gradle"), script + "plugins { id 'java' }\napply from: '" + marker + "'\n");
+            if (!buildscript && atLeast(6, 8)) {
+                Files.writeString(fixture.root().resolve("settings.gradle"),
+                        "\ndependencyResolutionManagement { " + repositories + " }\n", StandardOpenOption.APPEND);
+                repositories = "";
+            }
+            Files.writeString(fixture.app().resolve(marker), (buildscript ? "" : repositories + policies
+                    + "dependencies { " + (kind.equals("changing")
+                    ? "implementation('fixture:" + artifact + ":1.0') { changing = true }" : "implementation 'fixture:" + artifact + ":1.+'") + " }\n")
+                    + "task warmSelection { doLast { configurations.compileClasspath.files } }\n");
+            // Gradle 6.6+ can populate its native cache with an older timestamp without sleeping.
+            execute(Path.of("sh"), fixture.root().resolve("gradlew").toString(), "--project-dir", fixture.root().toString(),
+                    "--quiet", "-Dorg.gradle.internal.test.clockoffset=-1800000", ":app:warmSelection");
+            if (supportsConfigurationCache()) {
+                Files.writeString(fixture.root().resolve("gradle.properties"),
+                        "org.gradle.configuration-cache=true\norg.gradle.unsafe.configuration-cache=true\n"
+                                + "org.gradle.configuration-cache.problems=fail\norg.gradle.unsafe.configuration-cache-problems=fail\n");
+            }
+            long now = System.currentTimeMillis();
+            String captured = resolve(fixture, "compile", "class-path,source-path");
+            assertTrue(buildscript ? captured.contains("--source-path") : captured.contains(artifact + "-1.0.jar"), captured);
+            assertEquals(captured, run("gradle", "--root-project-dir", fixture.root().toString(), "--project-path", ":app",
+                    "--source-set", "main", "--classpath", "compile", "-r", "class-path,source-path", "--refresh"));
+            Path cache = ModuleRepositorySession.cacheDirectory(System.getProperty("os.name"),
+                    Path.of(System.getProperty("user.home")), System.getenv()).resolve("projects");
+            int checked = 0;
+            try (var entries = Files.walk(cache)) {
+                for (Path file : entries.filter(path -> path.toString().endsWith(".properties")).toList()) {
+                    if (!Files.readString(file).contains(marker)) continue;
+                    var stored = new Properties();
+                    try (var input = Files.newInputStream(file)) {
+                        stored.load(input);
+                    }
+                    if (stored.getProperty("valid-until") == null) continue;
+                    long remaining = Long.parseLong(stored.getProperty("valid-until")) - now;
+                    long expected = atLeast(6, 6) ? 1_800_000 : 3_600_000;
+                    assertTrue(Math.abs(remaining - expected) < 300_000,
+                            "Expected about " + expected + " ms remaining, got " + remaining + " ms in " + file);
+                    checked++;
+                }
+            }
+            assertTrue(checked > 0, "Expected a cached answer for " + marker);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void cachedArgumentsRefreshUnlockedDynamicSelections() throws Exception {
+        var fixture = fixture(false);
+        Path repository = fixture.root().resolve("repository");
+        publish(repository, "dynamic", "1.0", false, "");
+        Path versions = Files.createDirectories(repository.resolve("fixture/dynamic")).resolve("maven-metadata.xml");
+        String metadata = "<metadata><groupId>fixture</groupId><artifactId>dynamic</artifactId><versioning><versions>%s</versions></versioning></metadata>";
+        Files.writeString(versions, metadata.formatted("<version>1.0</version>"));
+        Files.writeString(fixture.app().resolve("build.gradle"), """
+                plugins { id 'java' }
+                repositories { maven { url = rootProject.file('repository') } }
+                dependencies { implementation 'fixture:dynamic:1.+' }
+                configurations.all { resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds' }
+                """);
+        if (supportsConfigurationCache()) {
+            Files.writeString(fixture.root().resolve("gradle.properties"),
+                    "org.gradle.configuration-cache=true\norg.gradle.unsafe.configuration-cache=true\n"
+                            + "org.gradle.configuration-cache.problems=fail\norg.gradle.unsafe.configuration-cache-problems=fail\n");
+        }
+        // A lock file alone does not mean this configuration has active lock coverage.
+        Files.writeString(fixture.app().resolve("dependencies.lock"),
+                "{\"compileClasspath\":{\"fixture:dynamic\":{\"locked\":\"1.0\"}}}\n");
+        assertTrue(resolve(fixture, "compile", "class-path,source-path").contains("dynamic-1.0.jar"));
+        publish(repository, "dynamic", "1.1", false, "");
+        Files.writeString(versions, metadata.formatted("<version>1.0</version><version>1.1</version>"));
+        assertTrue(resolve(fixture, "compile", "class-path,source-path").contains("dynamic-1.1.jar"));
+        assertTrue(resolve(fixture, "compile", "class-path,source-path").contains("dynamic-1.1.jar"));
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void cachedCompilerArgumentsFollowDynamicTaskClasspathOverrides() throws Exception {
+        var fixture = fixture(false);
+        Path repository = fixture.root().resolve("repository");
+        publish(repository, "compiler-path", "1.0", false, "");
+        Path versions = Files.createDirectories(repository.resolve("fixture/compiler-path")).resolve("maven-metadata.xml");
+        String metadata = "<metadata><groupId>fixture</groupId><artifactId>compiler-path</artifactId><versioning><versions>%s</versions></versioning></metadata>";
+        Files.writeString(versions, metadata.formatted("<version>1.0</version>"));
+        Files.writeString(fixture.app().resolve("build.gradle"), """
+                plugins { id 'java' }
+                repositories { maven { url = rootProject.file('repository') } }
+                configurations { actualCompilerPath }
+                dependencies { actualCompilerPath 'fixture:compiler-path:1.+' }
+                configurations.actualCompilerPath.resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds'
+                configurations.compileClasspath.incoming.beforeResolve { throw new GradleException('Unused classpath') }
+                tasks.compileJava { classpath = configurations.actualCompilerPath }
+                """);
+        Files.writeString(fixture.root().resolve("gradle.properties"),
+                "org.gradle.configuration-cache=true\norg.gradle.configuration-cache.problems=fail\n");
+        assertTrue(compilerOptions(fixture, "main").contains("compiler-path-1.0.jar"));
+        publish(repository, "compiler-path", "1.1", false, "");
+        Files.writeString(versions, metadata.formatted("<version>1.0</version><version>1.1</version>"));
+        assertTrue(compilerOptions(fixture, "main").contains("compiler-path-1.1.jar"));
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void compilerCacheUsesOnlyTheCompilerPathsResolutionPolicy() throws Exception {
+        var fixture = fixture(false);
+        Path repository = fixture.root().resolve("repository");
+        publish(repository, "unrelated", "1.0", false, "");
+        Files.writeString(fixture.app().resolve("build.gradle"), """
+                plugins { id 'java' }
+                repositories { maven { url = rootProject.file('repository') } }
+                configurations { unrelated }
+                dependencies { unrelated('fixture:unrelated:1.0') { changing = true } }
+                configurations.unrelated.resolutionStrategy.cacheChangingModulesFor 0, 'seconds'
+                configurations.unrelated.files
+                tasks.compileJava { classpath = files(rootProject.file('plain.jar')) }
+                """);
+        Files.writeString(fixture.root().resolve("gradle.properties"),
+                "org.gradle.configuration-cache=true\norg.gradle.configuration-cache.problems=fail\n");
+        Path launches = trackGradleInvocations(fixture);
+        String first = compilerOptions(fixture, "main");
+        assertTrue(first.contains("plain.jar"), first);
+        assertEquals(first, compilerOptions(fixture, "main"));
+        assertEquals(1, Files.readAllLines(launches).size());
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void buildLogicCaptureUsesOnlyNativelyResolvedConfigurations() throws Exception {
+        var fixture = fixture(false);
+        Path logic = Files.createDirectories(fixture.root().resolve("buildSrc"));
+        Files.writeString(logic.resolve("build.gradle"), """
+                plugins { id 'java' }
+                tasks.compileJava { classpath = files() }
+                configurations.compileClasspath.incoming.beforeResolve {
+                    throw new GradleException('Unused build-logic compile classpath was resolved')
+                }
+                """);
+        Path source = Files.createDirectories(logic.resolve("src/main/java")).resolve("SourceRoot.java");
+        Files.writeString(source, "public class SourceRoot { public static String value() { return \"from-build-logic\"; } }\n");
+        Files.writeString(fixture.app().resolve("build.gradle"),
+                "\nsourceSets.main.java.srcDirs = [SourceRoot.value()]\n", StandardOpenOption.APPEND);
+        String captured = resolve(fixture, "compile", "source-path");
+        assertTrue(captured.contains(fixture.app().resolve("from-build-logic").toString()), captured);
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void partialCoreLocksLeaveUnlockedSelectionsSubjectToTheirLifetime() throws Exception {
+        var fixture = fixture(false);
+        Path repository = fixture.root().resolve("repository");
+        publish(repository, "locked", "1.0", false, "");
+        publish(repository, "unlocked", "1.0", false, "");
+        Path versions = Files.createDirectories(repository.resolve("fixture/unlocked")).resolve("maven-metadata.xml");
+        String metadata = "<metadata><groupId>fixture</groupId><artifactId>unlocked</artifactId><versioning><versions>%s</versions></versioning></metadata>";
+        Files.writeString(versions, metadata.formatted("<version>1.0</version>"));
+        Files.writeString(fixture.app().resolve("build.gradle"), """
+                plugins { id 'java' }
+                repositories { maven { url = rootProject.file('repository') } }
+                dependencies {
+                    implementation 'fixture:locked:1.0'
+                    implementation 'fixture:unlocked:1.+'
+                }
+                dependencyLocking {
+                    lockAllConfigurations()
+                    ignoredDependencies.add('fixture:unlocked')
+                }
+                configurations.all { resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds' }
+                """);
+        Files.writeString(fixture.app().resolve("gradle.lockfile"),
+                "fixture:locked:1.0=compileClasspath,runtimeClasspath,testCompileClasspath,testRuntimeClasspath\nempty=annotationProcessor,testAnnotationProcessor\n");
+        assertTrue(resolve(fixture, "compile", "class-path,source-path").contains("unlocked-1.0.jar"));
+        publish(repository, "unlocked", "1.1", false, "");
+        Files.writeString(versions, metadata.formatted("<version>1.0</version><version>1.1</version>"));
+        String updated = resolve(fixture, "compile", "class-path,source-path");
+        assertTrue(updated.contains("unlocked-1.1.jar"), updated);
+        assertTrue(updated.contains("locked-1.0.jar"), updated);
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void locksDoNotMakeChangingContentsImmutable() throws Exception {
+        var fixture = fixture(false);
+        Path repository = fixture.root().resolve("repository");
+        publish(repository, "changing", "1.0", false, "");
+        Files.writeString(fixture.app().resolve("build.gradle"), """
+                plugins { id 'java' }
+                repositories { maven { url = rootProject.file('repository') } }
+                dependencies { implementation('fixture:changing:1.0') { changing = true } }
+                dependencyLocking { lockAllConfigurations() }
+                configurations.all { resolutionStrategy.cacheChangingModulesFor 0, 'seconds' }
+                """);
+        Files.writeString(fixture.app().resolve("gradle.lockfile"),
+                "fixture:changing:1.0=compileClasspath,runtimeClasspath,testCompileClasspath,testRuntimeClasspath\nempty=annotationProcessor,testAnnotationProcessor\n");
+        Path launches = trackGradleInvocations(fixture);
+        String first = resolve(fixture, "compile", "class-path,source-path");
+        assertTrue(first.contains("changing-1.0.jar"), first);
+        assertEquals(first, resolve(fixture, "compile", "class-path,source-path"));
+        assertEquals(2, Files.readAllLines(launches).size());
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void cachedArgumentsRefreshUnlockedBuildscriptSelections() throws Exception {
+        checkBuildscriptSelections(false);
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void cachedArgumentsRefreshUnlockedSettingsBuildscriptSelections() throws Exception {
+        checkBuildscriptSelections(true);
+    }
+
+    private void checkBuildscriptSelections(boolean settingsScript) throws Exception {
+        var fixture = fixture(false);
+        Path repository = fixture.root().resolve("repository");
+        publish(repository, "build-setup", "1.0", false, "");
+        Path versions = Files.createDirectories(repository.resolve("fixture/build-setup")).resolve("maven-metadata.xml");
+        String metadata = "<metadata><groupId>fixture</groupId><artifactId>build-setup</artifactId><versioning><versions>%s</versions></versioning></metadata>";
+        Files.writeString(versions, metadata.formatted("<version>1.0</version>"));
+        String buildscript = """
+                buildscript {
+                    repositories { maven { url = uri('%s') } }
+                    dependencies { classpath 'fixture:build-setup:1.+' }
+                    configurations.classpath.resolutionStrategy.cacheDynamicVersionsFor 0, 'seconds'
+                }
+                """.formatted(repository.toUri());
+        String selected = "gradle.ext.fixtureBuildscriptVersion = buildscript.configurations.classpath.resolvedConfiguration.firstLevelModuleDependencies.first().moduleVersion\n";
+        if (settingsScript) {
+            Path settings = fixture.root().resolve("settings.gradle");
+            Files.writeString(settings, buildscript + selected + Files.readString(settings));
+        }
+        Files.writeString(fixture.app().resolve("build.gradle"),
+                (settingsScript ? "" : buildscript) + "plugins { id 'java' }\n"
+                        + (settingsScript ? "" : selected)
+                        + "sourceSets.main.java.srcDirs = ['selected-' + gradle.ext.fixtureBuildscriptVersion]\n");
+        Files.writeString(fixture.root().resolve("gradle.properties"),
+                "org.gradle.configuration-cache=true\norg.gradle.configuration-cache.problems=fail\n");
+        assertTrue(resolve(fixture, "compile", "source-path").contains(fixture.app().resolve("selected-1.0").toString()));
+        publish(repository, "build-setup", "1.1", false, "");
+        Files.writeString(versions, metadata.formatted("<version>1.0</version><version>1.1</version>"));
+        assertTrue(resolve(fixture, "compile", "source-path").contains(fixture.app().resolve("selected-1.1").toString()));
+    }
+
+    @Test
+    @EnabledIf("detailedCoverage")
+    void cachedArgumentsFollowBuildSrcSourcesAndResources() throws Exception {
+        var fixture = fixture(false);
+        Path launches = trackGradleInvocations(fixture);
+        Path logic = Files.createDirectories(fixture.root().resolve("buildSrc"));
+        Files.writeString(logic.resolve("build.gradle"), "plugins { id 'java' }\n");
+        Path source = Files.createDirectories(logic.resolve("src/main/java")).resolve("SourceRoot.java");
+        String code = "public class SourceRoot { public static String value() { return \"%s\"; } }\n";
+        Files.writeString(source, code.formatted("first"));
+        Files.writeString(fixture.app().resolve("build.gradle"),
+                "\nsourceSets.main.java.srcDirs = [SourceRoot.value()]\n", StandardOpenOption.APPEND);
+        Files.writeString(fixture.root().resolve("gradle.properties"),
+                "org.gradle.configuration-cache=true\norg.gradle.configuration-cache.problems=fail\n");
+        assertTrue(resolve(fixture, "compile", "source-path").contains(fixture.app().resolve("first").toString()));
+        Files.writeString(source, code.formatted("second"));
+        assertTrue(resolve(fixture, "compile", "source-path").contains(fixture.app().resolve("second").toString()));
+        Path resource = Files.createDirectories(logic.resolve("src/main/resources")).resolve("source-root.txt");
+        Files.writeString(resource, "third");
+        Files.writeString(source, """
+                public class SourceRoot {
+                    public static String value() {
+                        try (var input = SourceRoot.class.getResourceAsStream("/source-root.txt")) {
+                            return new String(input.readAllBytes());
+                        } catch (java.io.IOException failure) { throw new java.io.UncheckedIOException(failure); }
+                    }
+                }
+                """);
+        assertTrue(resolve(fixture, "compile", "source-path").contains(fixture.app().resolve("third").toString()));
+        Files.writeString(resource, "fourth");
+        assertTrue(resolve(fixture, "compile", "source-path").contains(fixture.app().resolve("fourth").toString()));
+        // Application edits and build outputs are not build-configuration inputs.
+        Files.writeString(Files.createDirectories(fixture.app().resolve("fourth")).resolve("Edited.java"), "class Edited {}\n");
+        String stable = resolve(fixture, "compile", "source-path");
+        assertEquals(stable, resolve(fixture, "compile", "source-path"));
+        assertEquals(4, Files.readAllLines(launches).size());
     }
 
     @Test
@@ -556,7 +995,9 @@ class GradleIntegrationTest {
                 import org.gradle.api.Plugin;
                 import org.gradle.api.Project;
                 public class BuildSetup implements Plugin<Project> {
-                    public void apply(Project project) {}
+                    public void apply(Project project) {
+                        project.getExtensions().getExtraProperties().set("fixtureSourceRoot", "from-plugin");
+                    }
                 }
                 """);
         Path settings = fixture.root().resolve("settings.gradle");
@@ -574,6 +1015,17 @@ class GradleIntegrationTest {
         assertFalse(captured.contains(included.resolve("build/classes/java/main").toString()), captured);
         assertEquals(captured, run("gradle", "--root-project-dir", fixture.root().toString(), "--project-path", ":build-logic",
                 "--source-set", "main", "--classpath", "compile", "-r", "class-path,source-path"));
+        if (detailedCoverage()) {
+            Files.writeString(fixture.app().resolve("build.gradle"),
+                    "\nsourceSets.main.java.srcDirs = [rootProject.property('fixtureSourceRoot')]\n", StandardOpenOption.APPEND);
+            String first = resolve(fixture, "compile", "source-path");
+            assertTrue(first.contains(fixture.app().resolve("from-plugin").toString()), first);
+            Path plugin = sources.resolve("BuildSetup.java");
+            Files.writeString(plugin, Files.readString(plugin).replace("from-plugin", "changed-plugin"));
+            String changed = resolve(fixture, "compile", "source-path");
+            assertTrue(changed.contains(fixture.app().resolve("changed-plugin").toString()), changed);
+            assertEquals(changed, resolve(fixture, "compile", "source-path"));
+        }
     }
 
     @Test
@@ -1701,6 +2153,14 @@ class GradleIntegrationTest {
 
     private boolean supportsNamedCompositeCapture() {
         return atLeast(6, 0);
+    }
+
+    private static Path trackGradleInvocations(Fixture fixture) throws Exception {
+        Path wrapper = fixture.root().resolve("gradlew");
+        Path launches = fixture.root().resolve("launches.txt");
+        Files.writeString(wrapper, Files.readString(wrapper).replace("#!/bin/sh\n",
+                "#!/bin/sh\nprintf 'launch\\n' >> " + shellQuote(launches.toString()) + "\n"));
+        return launches;
     }
 
     private static void publish(Path repository, String artifact, String version, boolean sources, String dependencies) throws Exception {
