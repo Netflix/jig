@@ -590,6 +590,56 @@ class GradleCommandsTest {
 
     @Test
     @EnabledOnOs({OS.LINUX, OS.MAC})
+    void resolutionCacheHonorsTheEarliestDeadlineWithoutExtendingItOnHits() throws Exception {
+        var fixture = cacheFixture();
+        var values = capture(fixture);
+        String deadline = Long.toString(System.currentTimeMillis() + 60_000);
+        values.setProperty("valid-until", deadline);
+        storeCapture(fixture, values);
+        Path runtime = fixture.root().resolve("runtime.properties");
+        var later = new Properties();
+        try (var input = Files.newInputStream(runtime)) {
+            later.load(input);
+        }
+        later.setProperty("valid-until", Long.toString(Long.parseLong(deadline) + 60_000));
+        try (var output = Files.newOutputStream(runtime)) {
+            later.store(output, null);
+        }
+        var first = resolve(fixture, "compile", "class-path,source-path");
+        assertEquals(0, first.exitCode(), first.error());
+        assertEquals(first.output(), resolve(fixture, "compile", "class-path,source-path").output());
+        assertEquals(1, launches(fixture));
+
+        // Age the stored answer instead of depending on sleeps or wall-clock timing.
+        Path cache = ModuleRepositorySession.cacheDirectory(System.getProperty("os.name"),
+                Path.of(System.getProperty("user.home")), System.getenv()).resolve("projects");
+        int expired = 0;
+        try (var paths = Files.walk(cache)) {
+            for (Path file : paths.filter(path -> path.toString().endsWith(".properties")).toList()) {
+                var stored = new Properties();
+                try (var input = Files.newInputStream(file)) {
+                    stored.load(input);
+                }
+                if (deadline.equals(stored.getProperty("valid-until"))) {
+                    stored.setProperty("valid-until", "0");
+                    try (var output = Files.newOutputStream(file)) {
+                        stored.store(output, null);
+                    }
+                    expired++;
+                }
+            }
+        }
+        assertTrue(expired > 0, "The deadline must survive argument projection and cache hits");
+        values.setProperty("valid-until", "0");
+        storeCapture(fixture, values);
+        assertEquals(first.output(), resolve(fixture, "compile", "class-path,source-path").output());
+        assertEquals(2, launches(fixture));
+        assertEquals(first.output(), resolve(fixture, "compile", "class-path,source-path").output());
+        assertEquals(3, launches(fixture));
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
     void cachePrunesUnusedAnswersDailyAndTouchesHits() throws Exception {
         var fixture = cacheFixture();
         String name = java.util.UUID.randomUUID() + ".gradle";

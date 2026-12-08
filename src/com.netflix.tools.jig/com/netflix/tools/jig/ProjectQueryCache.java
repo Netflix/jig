@@ -87,7 +87,7 @@ final class ProjectQueryCache {
         prune();
         for (Path file : entries()) {
             var values = load(file);
-            if (!matches(values) || !artifactsExist(values)) {
+            if (expired(values) || !matches(values) || !artifactsExist(values)) {
                 continue;
             }
             var captures = new ArrayList<BuildCapture>();
@@ -114,7 +114,12 @@ final class ProjectQueryCache {
 
     void store(List<BuildCapture> captures) throws IOException {
         var inputs = new TreeSet<String>();
+        Long validUntil = null;
         for (var capture : captures) {
+            Long deadline = capture.validUntil();
+            if (deadline != null) {
+                validUntil = validUntil == null ? deadline : Math.min(validUntil, deadline);
+            }
             if (capture.optional("build-files.count") == null) {
                 return;
             }
@@ -148,6 +153,9 @@ final class ProjectQueryCache {
             inputs.add(root.resolve(javaHome).normalize().resolve("release").toString());
         }
         var values = new Properties();
+        if (validUntil != null) {
+            values.setProperty("valid-until", validUntil.toString());
+        }
         values.setProperty("inputs", Integer.toString(inputs.size()));
         var state = new TreeSet<String>();
         int index = 0;
@@ -201,6 +209,18 @@ final class ProjectQueryCache {
                     StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {
             Files.deleteIfExists(temporary);
+        }
+    }
+
+    private static boolean expired(Properties values) {
+        String value = values.getProperty("valid-until");
+        if (value == null) {
+            return false;
+        }
+        try {
+            return Long.parseLong(value) <= System.currentTimeMillis();
+        } catch (NumberFormatException failure) {
+            return true;
         }
     }
 

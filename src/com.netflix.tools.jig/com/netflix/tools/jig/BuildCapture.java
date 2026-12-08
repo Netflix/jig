@@ -61,7 +61,12 @@ final class BuildCapture {
         putList(values, "arguments", arguments);
         var inputs = new java.util.TreeSet<String>();
         boolean reported = !captures.isEmpty();
+        Long validUntil = null;
         for (var capture : captures) {
+            Long deadline = capture.validUntil();
+            if (deadline != null) {
+                validUntil = validUntil == null ? deadline : Math.min(validUntil, deadline);
+            }
             if (capture.optional("build-files.count") == null) {
                 reported = false;
             } else {
@@ -75,6 +80,9 @@ final class BuildCapture {
         }
         if (reported) {
             putList(values, "build-files", List.copyOf(inputs));
+        }
+        if (validUntil != null) {
+            values.setProperty("valid-until", validUntil.toString());
         }
         return new BuildCapture(tool, values);
     }
@@ -112,6 +120,22 @@ final class BuildCapture {
 
     String optional(String name) {
         return values.getProperty(name);
+    }
+
+    Long validUntil() throws IOException {
+        String value = optional("valid-until");
+        if (value == null) {
+            return null;
+        }
+        try {
+            long deadline = Long.parseLong(value);
+            if (deadline >= 0) {
+                return deadline;
+            }
+        } catch (NumberFormatException failure) {
+            throw new IOException("Invalid " + tool + " capture deadline: " + value, failure);
+        }
+        throw new IOException("Invalid " + tool + " capture deadline: " + value);
     }
 
     void expect(String name, String expected) throws IOException {
