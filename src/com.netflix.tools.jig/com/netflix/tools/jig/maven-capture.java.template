@@ -46,12 +46,19 @@ import org.apache.maven.lifecycle.internal.LifecycleTask;
 import org.apache.maven.plugin.MojoExecution;
 import org.apache.maven.project.MavenProject;
 
+import REPOSITORY_PACKAGE.RepositorySystem;
+import DEFAULT_ARTIFACT;
+import REPOSITORY_PACKAGE.resolution.ArtifactRequest;
+import REPOSITORY_PACKAGE.resolution.ArtifactResult;
+import REPOSITORY_PACKAGE.resolution.ArtifactResolutionException;
+
 // Compiled against the selected Maven installation, not jig's relocated libraries.
 // Maven 3's starter is a class; Maven 4's starter is an interface.
 public final class Capture LIFECYCLE_ADAPTER LifecycleStarter {
     private LifecycleDependencyResolver dependencyResolver;
     private LifecycleExecutionPlanCalculator executionPlanCalculator;
     private Object toolchainManager;
+    private RepositorySystem repositorySystem;
 
     @Override
     public void execute(MavenSession session) {
@@ -142,6 +149,7 @@ public final class Capture LIFECYCLE_ADAPTER LifecycleStarter {
         private LifecycleExecutionPlanCalculator executionPlanCalculator;
         private LifecycleStarter lifecycleStarter;
         private Object toolchainManager;
+        private RepositorySystem repositorySystem;
         private MavenSession buildSession;
         private List<MavenProject> projects;
         private Map<String, Boolean> preparedSources;
@@ -224,6 +232,7 @@ public final class Capture LIFECYCLE_ADAPTER LifecycleStarter {
                     capture.dependencyResolver = dependencyResolver;
                     capture.executionPlanCalculator = executionPlanCalculator;
                     capture.toolchainManager = toolchainManager;
+                    capture.repositorySystem = repositorySystem;
                     capture.capture(session, preparedSources);
                 }
             }
@@ -242,16 +251,24 @@ public final class Capture LIFECYCLE_ADAPTER LifecycleStarter {
         values.setProperty("source-view", Boolean.toString(preparedSources == null
                 ? sourceView(selected, scope, options) : preparedSources.booleanValue()));
         List<String> paths = Collections.emptyList();
-        if (options.contains("class-path") || options.contains("module-path")) {
-            dependencyResolver.resolveProjectDependencies(selected, Collections.singleton(scope), Collections.singleton(scope), session, false, Collections.emptySet());
+        boolean binaries = options.contains("class-path") || options.contains("module-path");
+        boolean sources = options.contains("source-path");
+        if (binaries || sources) {
+            dependencyResolver.resolveProjectDependencies(selected, Collections.singleton(scope),
+                    binaries ? Collections.singleton(scope) : Collections.<String>emptySet(), session, false, Collections.emptySet());
             // Use the same native artifact view that Maven exposes to a mojo.
             selected.setArtifactFilter(new CumulativeScopeArtifactFilter(Collections.singleton(scope)));
-            paths = "test".equals(scope) ? selected.getTestClasspathElements()
-                    : "runtime".equals(scope) ? selected.getRuntimeClasspathElements() : selected.getCompileClasspathElements();
+            if (binaries) {
+                paths = "test".equals(scope) ? selected.getTestClasspathElements()
+                        : "runtime".equals(scope) ? selected.getRuntimeClasspathElements() : selected.getCompileClasspathElements();
+            }
         }
+        List<String> dependencySources = new ArrayList<String>();
+        if ("test".equals(scope)) dependencySources.addAll(selected.getCompileSourceRoots());
+        if (sources) dependencySources.addAll(dependencySources(session, selected));
         list(values, "classpath", paths);
         list(values, "sources", "test".equals(scope) ? selected.getTestCompileSourceRoots() : selected.getCompileSourceRoots());
-        list(values, "dependency-sources", "test".equals(scope) ? selected.getCompileSourceRoots() : Collections.<String>emptyList());
+        list(values, "dependency-sources", dependencySources);
         values.setProperty("output-directory", "test".equals(scope) ? selected.getBuild().getTestOutputDirectory() : selected.getBuild().getOutputDirectory());
         if (options.contains("release") || options.contains("system")) {
             Compiler compiler = compiler(session, selected, scope);
@@ -264,6 +281,28 @@ public final class Capture LIFECYCLE_ADAPTER LifecycleStarter {
                 values.setProperty("system", compiler.system);
             }
         }
+    }
+
+    private List<String> dependencySources(MavenSession session, MavenProject project) throws Exception {
+        List<ArtifactRequest> requests = new ArrayList<ArtifactRequest>();
+        for (org.apache.maven.artifact.Artifact dependency : project.getArtifacts()) {
+            requests.add(new ArtifactRequest(new DefaultArtifact(dependency.getGroupId(), dependency.getArtifactId(),
+                    "sources", "jar", dependency.getVersion()), project.getRemoteProjectRepositories(), "jig"));
+        }
+        List<ArtifactResult> results;
+        try {
+            results = repositorySystem.resolveArtifacts(session.getRepositorySession(), requests);
+        } catch (ArtifactResolutionException failure) {
+            results = failure.getResults();
+            for (ArtifactResult result : results) {
+                if (!result.isResolved() && !result.isMissing()) throw failure;
+            }
+        }
+        List<String> sources = new ArrayList<String>();
+        for (ArtifactResult result : results) {
+            if (result.isResolved()) sources.add(result.getArtifact().getFile().getCanonicalPath());
+        }
+        return sources;
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})

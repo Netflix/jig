@@ -52,6 +52,7 @@ final class MavenCaptureExtension {
         Path core = libraries.stream().filter(path -> path.getFileName().toString().startsWith("maven-core-"))
                 .findFirst().orElseThrow(() -> new IOException("Maven core API not found in " + mavenHome));
         byte[] starter;
+        byte[] session;
         try (var jar = new JarFile(core.toFile())) {
             var entry = jar.getJarEntry("org/apache/maven/lifecycle/internal/LifecycleStarter.class");
             if (entry == null) {
@@ -60,11 +61,23 @@ final class MavenCaptureExtension {
             try (var input = jar.getInputStream(entry)) {
                 starter = input.readAllBytes();
             }
+            try (var input = jar.getInputStream(jar.getJarEntry("org/apache/maven/execution/MavenSession.class"))) {
+                session = input.readAllBytes();
+            }
         }
         boolean interfaceStarter = ClassFile.of().parse(starter).flags().has(AccessFlag.INTERFACE);
+        // Maven 3.0 uses Sonatype Aether; later versions use Eclipse Aether.
+        String repositoryPackage = ClassFile.of().parse(session).methods().stream()
+                .filter(method -> method.methodName().equalsString("getRepositorySession"))
+                .findFirst().orElseThrow(() -> new IOException("Maven repository session API not found in " + core))
+                .methodTypeSymbol().returnType().packageName();
         String source = new String(resource("maven-capture.java.template"), StandardCharsets.UTF_8)
-                .replace("LIFECYCLE_ADAPTER", interfaceStarter ? "implements" : "extends");
-        byte[] descriptor = resource(prepare ? "maven-build-components.xml" : "maven-components.xml");
+                .replace("LIFECYCLE_ADAPTER", interfaceStarter ? "implements" : "extends")
+                .replace("REPOSITORY_PACKAGE", repositoryPackage)
+                .replace("DEFAULT_ARTIFACT", repositoryPackage + (repositoryPackage.equals("org.sonatype.aether")
+                        ? ".util.artifact.DefaultArtifact" : ".artifact.DefaultArtifact"));
+        byte[] descriptor = new String(resource(prepare ? "maven-build-components.xml" : "maven-components.xml"), StandardCharsets.UTF_8)
+                .replace("REPOSITORY_PACKAGE", repositoryPackage).getBytes(StandardCharsets.UTF_8);
         var inputs = new ByteArrayOutputStream();
         try (var fingerprint = new DataOutputStream(inputs)) {
             byte[] code = source.getBytes(StandardCharsets.UTF_8);
